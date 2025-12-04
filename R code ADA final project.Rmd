@@ -1,0 +1,310 @@
+---
+title: "ADA Final Project"
+author: "Eyerusalem Zewde"
+date: "2025-12-03"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+#Install packages
+```{r}
+install.packages("srvyr")
+install.packages("mice")
+install.packages("readr")
+install.packages("VIM")
+install.packages("lattice")
+install.packages("ResourceSelection")
+install.packages("pROC")
+```
+
+```{r}
+install.packages(c(
+  "tidyverse",   # data wrangling + ggplot2
+  "haven",       # read_sav
+  "janitor",     # clean names, missing helpers
+  "skimr",       # quick summaries
+  "survey",      # survey-weighted analysis
+  "srvyr",       # tidy interface to survey
+  "car",         # VIF
+  "pROC",        # ROC / AUC
+  "svylogitgof"  # F-adjusted mean residual GOF
+))
+```
+#Load NHANES datasets and Select variables
+```{r}
+nhanes_raw <- read_sav(
+  "C:/Users/getey/OneDrive - Washington University in St. Louis/Desktop/WashU/Fall 2025/ADA/Merged dataset.sav")
+
+nhanes_select <- nhanes_raw %>%
+  select(SEQN, RIAGENDR, RIDAGEYR, RIDRETH1,DIQ010, BMXBMI, BPQ020, BPQ080) 
+```
+
+#Catagorize BMI
+```{r}
+nhanes_recode <- nhanes_select %>%
+  mutate(
+    # make sure BMI is numeric
+    BMI = as.numeric(BMXBMI),
+
+    # BMI categories
+    BMI_cat = case_when(
+      BMI < 18.5 ~ "Underweight",          # <18.5
+      BMI >= 18.5 & BMI < 25 ~ "Normal",   # 18.5–24.9
+      BMI >= 25   & BMI < 30 ~ "Overweight", # 25–29.9
+      BMI >= 30 ~ "Obese",                 # ≥30
+      TRUE ~ NA_character_
+    ),
+    BMI_cat = factor(
+      BMI_cat,
+      levels = c("Normal", "Overweight", "Obese", "Underweight")  # ref = Normal
+    )
+  )
+```
+
+#Recode Variables
+```{r}
+nhanes_recode <- nhanes_recode %>%
+  mutate(
+    # covariates
+    Age    = as.numeric(RIDAGEYR),
+    Gender = factor(RIAGENDR,
+                    levels = c(1, 2),
+                    labels = c("Male", "Female")),
+    Race   = factor(RIDRETH1,
+                    levels = c(1, 2, 3, 4, 5),
+                    labels = c("Mexican American", "Other Hispanic",
+                               "Non-Hispanic White", "Non-Hispanic Black",
+                               "Other")),
+    
+    # Diabetes: DIQ010 (1=Yes, 2=No, 3=Borderline, 7/9 missing)
+    Diabetes = case_when(
+      DIQ010 == 1 ~ 1,
+      DIQ010 %in% c(2, 3) ~ 0,
+      DIQ010 %in% c(7, 9) ~ NA_real_,
+      TRUE ~ NA_real_
+    ),
+    Diabetes = factor(Diabetes,
+                      levels = c(0, 1),
+                      labels = c("No", "Yes")),
+    
+    # Hypertension: BPQ020 (1=Yes, 2=No, 7/9 missing)
+    Hypertension = case_when(
+      BPQ020 == 1 ~ 1,
+      BPQ020 == 2 ~ 0,
+      BPQ020 %in% c(7, 9) ~ NA_real_,
+      TRUE ~ NA_real_
+    ),
+    Hypertension = factor(Hypertension,
+                          levels = c(0, 1),
+                          labels = c("No", "Yes")),
+    Hypertension_num = as.numeric(Hypertension) - 1,  # 0/1 version
+    
+    # Cholesterol: BPQ080 (1=Yes, 2=No, 7/9 missing)
+    Cholesterol = case_when(
+      BPQ080 == 1 ~ 1,
+      BPQ080 == 2 ~ 0,
+      BPQ080 %in% c(7, 9) ~ NA_real_,
+      TRUE ~ NA_real_
+    ),
+    Cholesterol = factor(Cholesterol,
+                         levels = c(0, 1),
+                         labels = c("No", "Yes")),
+    chol_cat = Cholesterol
+  )
+```
+
+#Install packages
+```{r}
+design_vars <- nhanes_raw %>%
+  select(SEQN, SDMVPSU, SDMVSTRA, WTMEC2YR)
+
+nhanes_recode <- nhanes_recode %>%
+  left_join(design_vars, by = "SEQN")
+```
+
+```{r}
+nhanes_recode <- nhanes_recode %>%
+  left_join(design_vars, by = "SEQN")
+```
+
+#Check missingness
+```{r}
+analysis_vars <- nhanes_recode %>%
+  select(Hypertension_num, BMI_cat, chol_cat, Diabetes,
+         Age, Gender, Race,
+         SDMVPSU, SDMVSTRA, WTMEC2YR)
+
+# counts
+analysis_vars %>%
+  summarise(across(everything(), ~ sum(is.na(.)))) %>%
+  pivot_longer(everything(),
+               names_to = "variable",
+               values_to = "n_missing")
+
+# percentages
+analysis_vars %>%
+  summarise(across(everything(), ~ mean(is.na(.)) * 100)) %>%
+  pivot_longer(everything(),
+               names_to = "variable",
+               values_to = "pct_missing") %>%
+  arrange(desc(pct_missing))
+```
+
+#complete-case analytic dataset with valid MEC weights
+```{r}
+nhanes_cc <- nhanes_recode %>%
+  filter(
+    !is.na(Hypertension_num),
+    !is.na(BMI_cat),
+    !is.na(chol_cat),
+    !is.na(Diabetes),
+    !is.na(Age),
+    !is.na(Gender),
+    !is.na(Race),
+    !is.na(SDMVPSU),
+    !is.na(SDMVSTRA),
+    !is.na(WTMEC2YR),
+    WTMEC2YR > 0      # very important: keep only those with positive MEC weight
+  )
+```
+
+#Build NHANES survey design object
+```{r}
+nhanes_design <- svydesign(
+  id      = ~SDMVPSU,
+  strata  = ~SDMVSTRA,
+  weights = ~WTMEC2YR,
+  nest    = TRUE,
+  data    = nhanes_cc
+)
+```
+
+#Primary survey-weighted logistic regression
+```{r}
+model_htn <- svyglm(
+  Hypertension_num ~ BMI_cat + chol_cat + Diabetes +
+    Age + Gender + Race,
+  design = nhanes_design,
+  family = quasibinomial()
+)
+
+summary(model_htn)
+```
+
+#Adjusted ORs and 95% CIs
+```{r}
+or_ci <- cbind(
+  OR  = exp(coef(model_htn)),
+  exp(confint(model_htn))
+)
+
+or_ci
+```
+
+#Diagnostics
+#Multicollinearity (VIF on unweighted glm)
+```{r}
+glm_unweighted <- glm(
+  Hypertension_num ~ BMI_cat + chol_cat + Diabetes +
+    Age + Gender + Race,
+  data   = nhanes_cc,
+  family = binomial()
+)
+
+car::vif(glm_unweighted)
+```
+#Discrimination: ROC & AUC
+```{r}
+nhanes_cc$pred_htn <- predict(model_htn, type = "response")
+
+roc_obj <- roc(
+  response  = nhanes_cc$Hypertension_num,
+  predictor = nhanes_cc$pred_htn,
+  quiet     = TRUE
+)
+
+auc(roc_obj)
+plot(roc_obj)
+```
+
+#Predicted Probabilities
+```{r}
+newdata <- expand.grid(
+  BMI_cat   = levels(nhanes_cc$BMI_cat),
+  chol_cat  = factor("No", levels = levels(nhanes_cc$chol_cat)),
+  Diabetes  = factor("No", levels = levels(nhanes_cc$Diabetes)),
+  Age       = 60,
+  Gender    = factor("Female", levels = levels(nhanes_cc$Gender)),
+  Race      = factor("Non-Hispanic White", levels = levels(nhanes_cc$Race))
+)
+
+newdata$pred_prob <- predict(model_htn, newdata = newdata, type = "response")
+newdata
+```
+
+#Descriptive Table 
+```{r}
+library(srvyr)
+library(gtsummary)
+# Table 1. Weighted characteristics
+library(dplyr)
+library(table1)
+library(Hmisc)   # for label()
+
+# Work on a copy just for descriptives
+desc_data <- nhanes_cc
+
+# Recodes for readability (only if needed – many are already factors)
+desc_data <- desc_data %>%
+  mutate(
+    Gender = factor(Gender, levels = c("Male", "Female")),
+    Race   = factor(Race, levels = c(
+      "Mexican American",
+      "Other Hispanic",
+      "Non-Hispanic White",
+      "Non-Hispanic Black",
+      "Other"
+    )),
+    BMI_cat = factor(BMI_cat, levels = c(
+      "Underweight", "Normal", "Overweight", "Obese"
+    )),
+    Hypertension = factor(Hypertension, levels = c("No", "Yes"))
+  )
+
+# Variable labels for the table
+label(desc_data$Age)         <- "Age (years)"
+label(desc_data$Gender)      <- "Sex"
+label(desc_data$Race)        <- "Race/ethnicity"
+label(desc_data$BMI_cat)     <- "BMI category"
+label(desc_data$Diabetes)    <- "Diabetes (self-reported)"
+label(desc_data$chol_cat)    <- "High cholesterol (self-reported)"
+label(desc_data$Hypertension)<- "Hypertension (self-reported)"
+
+# Stratified descriptive table by hypertension status
+table1(~ Age + Gender + Race + BMI_cat + Diabetes + chol_cat |
+    Hypertension,
+  data    = desc_data,overall = "Total"  )        # includes a Total column
+```
+
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r cars}
+summary(cars)
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
